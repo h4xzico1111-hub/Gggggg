@@ -1,0 +1,570 @@
+<?php
+// Ek hi file. Login aur user ka data private GitHub repo mein save hota hai.
+ini_set('display_errors', '0');
+
+// ===== SIRF YEH DO CHEEZEIN BHARNI HAIN =====
+const GITHUB_TOKEN = '';      // Fine-grained token: sirf neeche wali repo, Contents = Read and write
+const GOOGLE_CLIENT_ID = '';  // Google Cloud Console > Credentials > OAuth client ID (Web application)
+const GITHUB_REPO = 'h4xzico1111-hub/Akai-anime-India-login';
+
+// Sirf in domains ki DKIM-pass mail payment maani jayegi
+const TRUSTED = ['famapp.in','hdfcbank.net','hdfcbank.bank.in','icicibank.com','icici.bank.in','sbi.co.in','sbi.bank.in',
+  'axisbank.com','axis.bank.in','kotak.com','kotak.bank.in','paytm.com','phonepe.com'];
+const AMOUNT_RE = [
+  '/your payment of\s*(?:Rs\.?|INR|₹)\s*([\d,]+(?:\.\d{1,2})?)\s*is successful/iu',
+  '/(?:Rs\.?|INR|₹)\s*([\d,]+(?:\.\d{1,2})?)\s*(?:has been |is )?(?:successfully )?(?:credited|received)/iu',
+  '/you(?:\'ve| have)? (?:successfully )?(?:received|been credited with)\s*(?:an amount of )?(?:Rs\.?|INR|₹)\s*([\d,]+(?:\.\d{1,2})?)/iu',
+];
+const UTR_RE = '/(?:UPI|UTR|Ref|Transaction ID)\D{0,40}(\d{12})/i';
+
+// Official brand page se icon ki image URL yahan daalein (khali = sirf naam)
+const ICONS = ['gpay'=>'', 'phonepe'=>'', 'paytm'=>''];
+
+function out($d, $code = 200) { http_response_code($code); header('Content-Type: application/json'); echo json_encode($d, JSON_INVALID_UTF8_SUBSTITUTE); exit; }
+
+function cmd($s, $c) {
+  static $n = 0; $tag = 'A'.(++$n); fwrite($s, "$tag $c\r\n"); $o = '';
+  while (($l = fgets($s)) !== false) {
+    if (strpos($l, "$tag ") === 0) {
+      if (strpos($l, "$tag OK") !== 0) throw new Exception('Gmail: '.trim(substr($l, strlen($tag))));
+      return $o;
+    }
+    $o .= $l;
+    if (preg_match('/\{(\d+)\}\r\n$/', $l, $m)) {
+      $left = (int)$m[1];
+      while ($left > 0 && ($x = fread($s, min($left, 8192))) !== false && $x !== '') { $o .= $x; $left -= strlen($x); }
+    }
+  }
+  throw new Exception('Gmail connection band ho gaya');
+}
+function literal($r) {
+  return preg_match('/\{(\d+)\}\r\n/', $r, $m, PREG_OFFSET_CAPTURE) ? substr($r, $m[0][1] + strlen($m[0][0]), (int)$m[1][0]) : '';
+}
+function text($raw) {
+  [$h, $b] = array_pad(preg_split("/\r?\n\r?\n/", $raw, 2), 2, '');
+  $h = preg_replace("/\r?\n[ \t]+/", ' ', $h);
+  if (preg_match('/^Content-Type:\s*multipart\/.*?boundary="?([^";\r\n]+)/mi', $h, $m)) {
+    $t = ''; foreach (array_slice(explode('--'.$m[1], $b), 1) as $p) $t .= ' '.text(ltrim($p)); return $t;
+  }
+  if (preg_match('/^Content-Transfer-Encoding:\s*base64/mi', $h)) $b = base64_decode($b);
+  elseif (preg_match('/^Content-Transfer-Encoding:\s*quoted-printable/mi', $h)) $b = quoted_printable_decode($b);
+  $b = preg_replace('/<(style|script)\b.*?<\/\1>/is', ' ', $b);
+  $b = html_entity_decode(strip_tags(str_replace('<', ' <', $b)), ENT_QUOTES, 'UTF-8');
+  return preg_replace('/[\s\x{00A0}]+/u', ' ', $b) ?? $b;
+}
+function domains($head) { // sirf Gmail ka sabse upar wala result
+  $head = preg_replace("/\r?\n[ \t]+/", ' ', $head);
+  if (!preg_match('/^Authentication-Results:\s*mx\.google\.com(.*)$/mi', $head, $m)) return [];
+  preg_match_all('/dkim=pass[^;]*?header\.(?:i|d)=(?:[^@\s;]*@)?([\w.-]+)/i', $m[1], $d);
+  return $d[1];
+}
+function trusted($list) {
+  foreach ($list as $d) foreach (TRUSTED as $t)
+    if (strtolower($d) === $t || substr(strtolower($d), -strlen($t) - 1) === ".$t") return true;
+  return false;
+}
+// $all = true: test ke liye aakhri 10 mail, warna sirf trusted domains ki
+function mails($gmail, $pass, $days = 30, $extra = '', $limit = 20) {
+  $s = @stream_socket_client('ssl://imap.gmail.com:993', $no, $err, 8);
+  if (!$s) throw new Exception("Is hosting se Gmail tak connection nahi bana: $err");
+  stream_set_timeout($s, 8); fgets($s);
+  $q = function ($v) { return '"'.addcslashes(str_replace(["\r","\n"], '', $v), '"\\').'"'; };
+  cmd($s, 'LOGIN '.$q($gmail).' '.$q(preg_replace('/[^A-Za-z]/', '', $pass)));
+  cmd($s, 'EXAMINE INBOX');
+  $raw = 'newer_than:'.$days.'d from:('.implode(' OR ', TRUSTED).') '.$extra;
+  preg_match('/\* SEARCH([\d ]*)/', cmd($s, 'UID SEARCH X-GM-RAW '.$q($raw)), $m);
+  $ids = preg_split('/\s+/', trim($m[1] ?? ''), -1, PREG_SPLIT_NO_EMPTY);
+  $res = [];
+  foreach (array_slice(array_reverse($ids), 0, $limit) as $uid) {
+    $f = cmd($s, "UID FETCH $uid (INTERNALDATE BODY.PEEK[])");
+    if (!preg_match('/INTERNALDATE "([^"]+)"/', $f, $d)) continue;
+    $msg = literal($f);
+    $dom = domains(preg_split("/\r?\n\r?\n/", $msg, 2)[0]);
+    $t = text($msg); $paise = null;
+    foreach (AMOUNT_RE as $re) if (preg_match($re, $t, $a)) { $paise = (int)round(str_replace(',', '', $a[1]) * 100); break; }
+    preg_match('/^Subject:\s*(.+(?:\r?\n[ \t].+)*)/mi', $msg, $sj);
+    $res[] = ['subject'=>trim(@iconv_mime_decode($sj[1] ?? '', 2, 'UTF-8') ?: ($sj[1] ?? '')), 'id'=>$uid, 'time'=>strtotime($d[1]), 'paise'=>$paise, 'utr'=>preg_match(UTR_RE, $t, $u) ? $u[1] : null,
+      'domain'=>$dom[0] ?? null, 'trusted'=>trusted($dom)];
+  }
+  fclose($s);
+  return $res;
+}
+
+// Payment link ko encrypt karne wali key. Is file ko kisi se share na karein.
+const APP_KEY = '7901d2dea7f6834be1c6fd27b5de0c24f0e5ecb04b6fbb69b796f633872949f4';
+function key_() { return hash('sha256', getenv('APP_SECRET') ?: APP_KEY, true); }
+function sealKey($u) {
+  $v = implode("\n", ['K', preg_replace('/@gmail\.com$/i', '', $u['g']), preg_replace('/[^A-Za-z]/', '', $u['a']), $u['u'], $u['n'] === 'Akai Anime India' ? '' : $u['n'], $u['pl'] ?? '']);
+  $iv = substr(hash_hmac('sha256', $v, key_(), true), 0, 12);
+  $c = openssl_encrypt($v, 'aes-256-gcm', key_(), OPENSSL_RAW_DATA, $iv, $tag);
+  return rtrim(strtr(base64_encode($iv.$tag.$c), '+/', '-_'), '=');
+}
+function seal($d) { // link ke andar ki jankari encrypted
+  $iv = random_bytes(12);
+  $c = openssl_encrypt(json_encode($d), 'aes-256-gcm', key_(), OPENSSL_RAW_DATA, $iv, $tag);
+  return rtrim(strtr(base64_encode($iv.$tag.$c), '+/', '-_'), '=');
+}
+function unseal($t) {
+  $r = base64_decode(strtr($t, '-_', '+/'));
+  $j = strlen($r) > 28 ? openssl_decrypt(substr($r, 28), 'aes-256-gcm', key_(), OPENSSL_RAW_DATA, substr($r, 0, 12), substr($r, 12, 16)) : false;
+  if ($j === false) throw new Exception('Payment link galat ya purana hai');
+  if (substr($j, 0, 2) === "K\n") {
+    [, $g, $a, $u, $n, $pl] = array_pad(explode("\n", $j), 6, '');
+    return ['g'=>strpos($g, '@') === false ? "$g@gmail.com" : $g, 'a'=>$a, 'u'=>$u, 'n'=>$n ?: 'Akai Anime India', 'k'=>1, 'pl'=>$pl];
+  }
+  return json_decode($j, true);
+}
+
+// ===== GitHub storage =====
+function http($url, $method = 'GET', $head = [], $body = null) {
+  $c = curl_init($url);
+  curl_setopt_array($c, [CURLOPT_RETURNTRANSFER=>true, CURLOPT_CUSTOMREQUEST=>$method, CURLOPT_HTTPHEADER=>$head, CURLOPT_USERAGENT=>'AkaiAnimeIndia', CURLOPT_TIMEOUT=>15]);
+  if ($body !== null) curl_setopt($c, CURLOPT_POSTFIELDS, $body);
+  $r = curl_exec($c); $code = curl_getinfo($c, CURLINFO_RESPONSE_CODE);
+  if ($r === false) throw new Exception('Server se connection nahi bana');
+  return [$code, json_decode($r, true)];
+}
+function gh($path, $method = 'GET', $body = null) {
+  $t = getenv('GITHUB_TOKEN') ?: GITHUB_TOKEN;
+  if (!$t) throw new Exception('GitHub token abhi nahi dala gaya');
+  return http('https://api.github.com/repos/'.GITHUB_REPO."/$path", $method, ["Authorization: Bearer $t", 'Accept: application/vnd.github+json'], $body === null ? null : json_encode($body));
+}
+function ghRead($file) {
+  [$code, $r] = gh("contents/$file");
+  if ($code === 404) return [[], null];
+  if ($code !== 200) throw new Exception("GitHub se data nahi mila ($code)");
+  $b = $r['content'] ?? '';
+  if (($r['encoding'] ?? '') === 'none') { // 1 MB se badi file
+    [$code, $x] = gh('git/blobs/'.$r['sha']);
+    if ($code !== 200) throw new Exception("GitHub se data nahi mila ($code)");
+    $b = $x['content'];
+  }
+  $raw = trim((string)base64_decode($b));
+  $d = $raw === '' ? [] : json_decode($raw, true);
+  if (!is_array($d)) throw new Exception("$file ka JSON kharab hai");
+  return [$d, $r['sha']];
+}
+function ghUpdate($file, $change) {
+  for ($i = 0; $i < 3; $i++) {
+    [$d, $sha] = ghRead($file);
+    $d = $change($d);
+    $body = ['message'=>"Update $file", 'content'=>base64_encode(json_encode($d, JSON_PRETTY_PRINT))];
+    if ($sha) $body['sha'] = $sha;
+    [$code] = gh("contents/$file", 'PUT', $body);
+    if ($code === 200 || $code === 201) return;
+    if ($code !== 409 && $code !== 422) break;
+    usleep(400000);
+  }
+  throw new Exception("GitHub par save nahi hua ($code)");
+}
+
+// ===== Login session =====
+function setSession($value, $expires) { setcookie('akai', $value, ['expires'=>$expires, 'path'=>'/', 'secure'=>true, 'httponly'=>true, 'samesite'=>'Lax']); }
+function startSession($email) { $x = time() + 30*86400; setSession(seal(['s'=>$email, 'x'=>$x]), $x); }
+function me() {
+  try { $s = unseal($_COOKIE['akai'] ?? ''); } catch (Throwable $e) { return null; }
+  return !empty($s['s']) && ($s['x'] ?? 0) > time() ? $s['s'] : null;
+}
+function userData($email) {
+  [$d] = ghRead('appdata.json');
+  return isset($d['data'][$email]) ? unseal($d['data'][$email]) : [];
+}
+function authAction($a, $p) {
+  if (isset($_SERVER['HTTP_ORIGIN']) && parse_url($_SERVER['HTTP_ORIGIN'], PHP_URL_HOST) !== strtok($_SERVER['HTTP_HOST'], ':'))
+    throw new Exception('Galat origin');
+  if ($a === 'logout') { setSession('', 1); out(['ok'=>1]); }
+  if ($a === 'save') {
+    $email = me();
+    if (!$email) throw new Exception('Dobara login karein');
+    $raw = $p('data'); $d = json_decode($raw, true);
+    if (!is_array($d) || strlen($raw) > 200000) throw new Exception('Data galat hai');
+    $blob = seal(array_intersect_key($d, ['cfg'=>1, 'apis'=>1, 'hidden'=>1])); // encrypted save
+    ghUpdate('appdata.json', function ($all) use ($email, $blob) { $all['data'][$email] = $blob; return $all; });
+    out(['ok'=>1]);
+  }
+  [$code, $g] = http('https://oauth2.googleapis.com/tokeninfo?id_token='.urlencode($p('credential')));
+  if ($code !== 200 || !GOOGLE_CLIENT_ID || ($g['aud'] ?? '') !== GOOGLE_CLIENT_ID || ($g['email_verified'] ?? '') !== 'true'
+    || !in_array($g['iss'] ?? '', ['accounts.google.com', 'https://accounts.google.com'], true))
+    throw new Exception('Google login fail ho gaya');
+  $email = strtolower($g['email']);
+  [$db] = ghRead('Login.json'); $u = $db['users'][$email] ?? null;
+  if ($u && ($u['google'] ?? '') !== $g['sub']) throw new Exception('Google account match nahi hua');
+  if (!$u) ghUpdate('Login.json', function ($db) use ($email, $g) {
+    $db['users'][$email] = $db['users'][$email] ?? ['email'=>$email, 'name'=>$g['name'] ?? '', 'google'=>$g['sub'], 'created'=>time()];
+    return $db;
+  });
+  startSession($email);
+  out(['ok'=>1]);
+}
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+  header('Cache-Control: no-store');
+  try {
+    $p = function ($k) { return trim((string)($_POST[$k] ?? '')); };
+    $a = $p('action');
+    if (in_array($a, ['google', 'logout', 'save'], true)) authAction($a, $p);
+    if (in_array($a, ['history', 'apikey', 'create'], true) && !me()) throw new Exception('Pehle login karein');
+    $link = function ($t) { return 'https://'.$_SERVER['HTTP_HOST'].strtok($_SERVER['REQUEST_URI'], '?').'#p='.$t; };
+    $amount = function () use ($p) {
+      $r = (int)$p('amount');
+      if ($r < 1 || $r > 100000) throw new Exception('Rakam 1 se 100000 tak rakhein');
+      return $r*100 - 1;
+    };
+    if ($a === 'history' || $a === 'api_history') {
+      if ($a === 'history') { $g = $p('gmail'); $pw = $p('app_password'); }
+      else {
+        $u = unseal($p('key'));
+        if (empty($u['k'])) throw new Exception('API key galat hai');
+        $g = $u['g']; $pw = $u['a'];
+      }
+      $days = in_array((int)$p('days'), [1, 7, 30], true) ? (int)$p('days') : 7;
+      $list = [];
+      foreach (mails($g, $pw, $days, '', 40) as $x)
+        if ($x['trusted'] && $x['paise'] !== null) $list[] = ['id'=>$x['id'], 'amount'=>number_format($x['paise']/100, 2), 'utr'=>$x['utr'], 'at'=>$x['time'], 'subject'=>$x['subject']];
+      out(['list'=>$list]);
+    }
+    if ($a === 'apikey' || $a === 'create') {
+      if ($p('upi_id') === '' || $p('payee_name') === '') throw new Exception('UPI ID aur naam bharein');
+      $u = ['g'=>$p('gmail'), 'a'=>$p('app_password'), 'u'=>$p('upi_id'), 'n'=>$p('payee_name')];
+      mails($u['g'], $u['a'], 1, '', 1); // login jaanch
+      if ($a === 'apikey') {
+        if (!preg_match('/^\d+:\d+(,\d+:\d+)*$/', $p('plans'))) throw new Exception('Plan aur keemat chunein');
+        out(['key'=>sealKey($u + ['pl'=>$p('plans')])]);
+      }
+      out(['token'=>seal($u + ['p'=>$amount(), 'c'=>time(), 'd'=>0, 'r'=>''])]);
+    }
+    if ($a === 'api_create') {
+      $u = unseal($p('key'));
+      if (empty($u['k'])) throw new Exception('API key galat hai');
+      unset($u['k']);
+      if ($p('upi_id') !== '') $u['u'] = $p('upi_id');
+      if ($p('payee_name') !== '') $u['n'] = $p('payee_name');
+      $num = function ($k, $def, $max) use ($p) { return $p($k) === '' ? $def : max(0, min($max, (int)$p($k))); };
+      $days = max(0, min(3660, (int)$p('plan_days')));
+      if (!empty($u['pl'])) { // keemat key se tay hoti hai
+        $map = [];
+        foreach (explode(',', $u['pl']) as $x) { [$d, $r] = explode(':', $x); $map[(int)$d] = (int)$r; }
+        if (empty($map[$days])) throw new Exception('Is API key mein yeh plan nahi hai');
+        $paise = $map[$days]*100 - 1;
+      } else $paise = $amount();
+      unset($u['pl']);
+      $t = seal($u + ['p'=>$paise, 'c'=>time(), 'd'=>$days, 'r'=>substr($p('ref'), 0, 60), 'm'=>$num('retries', 2, 10), 'l'=>$num('lock_seconds', 120, 3600)]);
+      out(['token'=>$t, 'url'=>$link($t), 'amount'=>number_format($paise/100, 2, '.', '')]);
+    }
+    if ($a === 'info' || $a === 'api_info' || $a === 'check' || $a === 'api_status') {
+      $o = unseal($p('token'));
+      if (empty($o['p'])) throw new Exception('Payment link galat hai');
+      if ($a === 'info' || $a === 'api_info') out(['amount'=>number_format($o['p']/100, 2, '.', ''), 'upi'=>$o['u'], 'name'=>$o['n'], 'retries'=>$o['m'] ?? 2, 'lock'=>$o['l'] ?? 120, 'ref'=>$o['r'] ?? '', 'plan_days'=>$o['d'] ?? 0, 'created'=>$o['c']]);
+      $utr = $p('utr');
+      if (!preg_match('/^\d{12}$/', $utr)) throw new Exception('12 ank ka sahi UTR daalein');
+      foreach (mails($o['g'], $o['a'], 30, $utr, 5) as $m)
+        if ($m['trusted'] && $m['utr'] === $utr && $m['paise'] === $o['p'] && $m['time'] >= $o['c'] - 30) {
+          $days = $o['d'] ?? 0;
+          out(['status'=>'paid', 'utr'=>$utr, 'at'=>$m['time'], 'amount'=>number_format($o['p']/100, 2, '.', ''),
+            'ref'=>$o['r'] ?? '', 'plan_days'=>$days, 'valid_till'=>$days ? $m['time'] + $days*86400 : null]);
+        }
+      out(['status'=>'pending']);
+    }
+    throw new Exception('Unknown action');
+  } catch (Throwable $e) { out(['error'=>$e->getMessage()], 400); }
+}
+header('Cache-Control: no-store');
+$me = me(); $cloud = null; $cloudError = '';
+if ($me) try { $cloud = (object)userData($me); } catch (Throwable $e) { $cloudError = $e->getMessage(); }
+?>
+<!doctype html>
+<html lang="hi">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<title>Akai Anime India · Payments</title>
+<style>
+:root{--bg:#f4e9de;--card:#fffaf4;--field:#fff;--ink:#3b2416;--mute:#8a6a55;--line:#e6d3c1;--go:#8b5030;--go2:#b5743f;--ok:#2f7d46;color-scheme:light}
+*{box-sizing:border-box}[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,sans-serif}
+header{color:#fff;padding:18px;background:linear-gradient(135deg,#6b3a1f,var(--go2));font-size:20px;font-weight:800;text-align:center}
+main{max-width:520px;margin:auto;padding:14px}
+nav{display:flex;gap:6px;margin-bottom:12px}
+nav button{margin:0;padding:10px 4px;font-size:13px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:16px;margin-bottom:12px}
+h2{margin:0 0 8px;font-size:17px}
+input,select,button,.btn{display:block;width:100%;padding:12px;margin:8px 0;font:inherit;border-radius:10px;border:1px solid var(--line);background:var(--field);color:var(--ink);text-align:center;text-decoration:none}
+button,.btn{cursor:pointer;font-weight:600}button:disabled{opacity:.6}
+.main,nav .on{background:linear-gradient(135deg,var(--go),var(--go2));border-color:var(--go2);color:#fff}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:12px;text-align:center}
+.stats .card{margin:0;padding:12px 4px}.stats b{display:block;font-size:19px;color:var(--ok)}
+.mute,small{color:var(--mute);font-size:13px;display:block}
+.row{display:flex;justify-content:space-between;gap:10px;padding:12px 0;border-top:1px solid var(--line)}
+.row b{color:var(--ok);font-size:17px;white-space:nowrap}
+.mini{width:auto;display:inline-block;margin:4px 6px 0 0;padding:4px 12px;font-size:12px}
+pre{background:var(--field);border:1px solid var(--line);border-radius:10px;padding:10px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;margin:8px 0 0}
+.plan{display:flex;align-items:center;gap:8px;padding:6px 0}
+.plan input{margin:0;width:auto}.plan input[type=number]{width:96px;margin-left:auto}
+pre:empty{display:none}
+#pop{position:fixed;inset:0;background:#000b;display:flex;align-items:center;justify-content:center;padding:20px;text-align:center}
+#pop .card{max-width:340px;margin:0}
+#pay{text-align:center}.amt{font-size:42px;font-weight:800;color:var(--go)}
+.badge{display:inline-block;margin:4px 6px 0 0;padding:3px 10px;border-radius:20px;background:var(--bg);font-size:13px;font-weight:600}
+#qr{display:inline-block;background:#fff;padding:14px;border-radius:16px;margin:12px 0}
+.btn img{height:22px;vertical-align:middle;margin-right:8px}
+#gbtn{display:flex;align-items:center;justify-content:center;gap:14px;height:54px;border-radius:999px;background:#1c1c1f;border:1px solid #37373c;color:#f1f1f3}
+.tick{width:88px;height:88px;margin:10px auto;border-radius:50%;background:#2f8a4a;font-size:52px;line-height:88px}
+</style>
+</head>
+<body>
+<header>⛩️ Akai Anime India</header>
+<main>
+<section id="auth" class="card" hidden><h2>Login</h2>
+  <button type="button" id="gbtn"><svg viewBox="0 0 48 48" width="20" height="20" aria-hidden="true"><path fill="#ea4335" d="M24 9.5c3.5 0 6.6 1.2 9.1 3.6l6.8-6.8C35.8 2.4 30.3 0 24 0 14.6 0 6.5 5.4 2.6 13.2l7.9 6.2C12.4 13.7 17.7 9.5 24 9.5z"/><path fill="#4285f4" d="M47 24.5c0-1.6-.1-3.1-.4-4.5H24v9h12.9c-.6 3-2.3 5.5-4.8 7.2l7.7 6C44.4 38 47 31.8 47 24.5z"/><path fill="#fbbc05" d="M10.5 28.6c-.5-1.5-.8-3-.8-4.6s.3-3.1.8-4.6l-7.9-6.2C1 16.500 0 20.1 0 24s1 7.500 2.6 10.8l7.9-6.2z"/><path fill="#34a853" d="M24 48c6.500 0 11.9-2.100 15.9-5.800l-7.7-6c-2.100 1.4-4.900 2.300-8.200 2.300-6.3 0-11.600-4.200-13.500-9.9l-7.9 6.200C6.500 42.600 14.600 48 24 48z"/></svg>Continue with Google</button>
+</section>
+<div id="admin" hidden>
+  <nav>
+    <button data-tab="home" class="on">Dashboard</button><button data-tab="link">Link</button><button data-tab="api">API</button><button data-tab="set">Settings</button>
+  </nav>
+  <section id="t-home">
+    <div class="stats"><div class="card"><b id="sTotal">–</b><small>Total</small></div><div class="card"><b id="sCount">–</b><small>Payments</small></div><div class="card"><b id="sToday">–</b><small>24 ghante</small></div></div>
+    <div class="card"><h2>Payments</h2>
+      <select id="days"><option value="1">24 ghante</option><option value="7" selected>7 din</option><option value="30">30 din</option></select>
+      <button id="hist" class="main">Refresh</button><div id="list"></div></div>
+  </section>
+  <section id="t-link" class="card" hidden><h2>Payment link</h2>
+    <input id="amount" type="number" min="1" placeholder="Rakam (₹)">
+    <button id="create" class="main">Link banayein</button>
+    <div id="made" hidden><pre id="url"></pre><button data-copy="url">Link copy karein</button><a id="open" class="btn" target="_blank">Link kholein</a></div>
+  </section>
+  <section id="t-api" hidden>
+    <div class="card"><h2>1. Plan chunein</h2>
+      <label class="plan"><input type="checkbox" data-days="7" data-name="Weekly" checked>Weekly (7 din)<input type="number" min="1" value="29"></label>
+      <label class="plan"><input type="checkbox" data-days="30" data-name="Monthly" checked>Monthly (30 din)<input type="number" min="1" value="99"></label>
+      <label class="plan"><input type="checkbox" data-days="90" data-name="Quarterly">3 Mahine<input type="number" min="1" value="249"></label>
+      <label class="plan"><input type="checkbox" data-days="365" data-name="Yearly">Yearly<input type="number" min="1" value="799"></label>
+      <input id="kname" maxlength="30" placeholder="API ka naam (jaise: Website)">
+      <button id="mkkey" class="main">2. Create API</button></div>
+    <div class="card"><h2>Meri API keys</h2><div id="keys"></div></div>
+  </section>
+  <section id="t-set" class="card" hidden><h2>Settings</h2>
+    <form id="f">
+      <input name="gmail" type="email" placeholder="Gmail" required>
+      <input name="app_password" type="password" placeholder="Gmail App Password" required>
+      <input name="upi_id" placeholder="UPI ID" required>
+      <input name="payee_name" value="Akai Anime India" placeholder="Dukaan ka naam" required>
+      <button class="main">Save karein</button>
+    </form>
+    <button id="logout">Logout</button>
+  </section>
+</div>
+<section id="pay" class="card" hidden>
+  <small>Payment karein</small><h2 id="name"></h2><div class="amt" id="amt"></div>
+  <div id="box"><div id="qr"></div>
+    <a id="gpay" class="btn main">Google Pay</a><a id="phonepe" class="btn main">PhonePe</a><a id="paytm" class="btn main">Paytm</a><a id="upi" class="btn">Koi aur UPI app</a></div>
+  <div id="done" hidden><div class="tick">✓</div><h2>Payment successful</h2><small id="ref"></small></div>
+  <form id="vf"><small>Pay karne ke baad UTR daalein</small><input id="utr" inputmode="numeric" maxlength="12" pattern="\d{12}" placeholder="12 ank ka UTR" required><button class="main">Verify karein</button></form>
+</section>
+<button id="retry" class="main" hidden>Retry</button>
+<div id="pop" hidden><div class="card"><h2>Sorry 🙏</h2><p>Hamara server thoda slow hai. Apna UTR bhi ek baar jaanch lein aur thodi der baad dobara try karein. Paise kat gaye hon to dobara pay na karein.</p><h2 id="left"></h2><button id="popok">Theek hai</button></div></div>
+<pre id="log"></pre><button id="copylog" data-copy="log" class="mini" hidden>Reply copy karein</button>
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const log = t => { $('log').textContent = t; $('copylog').hidden = !t; };
+const ME = <?= json_encode($me, JSON_HEX_TAG) ?>, CLOUD = <?= json_encode($cloud, JSON_HEX_TAG | JSON_INVALID_UTF8_SUBSTITUTE) ?>;
+const KEYS = ['cfg', 'apis', 'hidden'];
+const store = (k, v) => { try { if (v === undefined) return JSON.parse(localStorage.getItem(k)); localStorage.setItem(k, JSON.stringify(v)); if (KEYS.includes(k)) push(); } catch {} return null; };
+let timer;
+const flush = () => {
+  clearTimeout(timer);
+  const data = Object.fromEntries(KEYS.map(k => [k, store(k)]).filter(x => x[1] !== null));
+  return api({action:'save', data:JSON.stringify(data)}).catch(x => log('Save nahi hua: ' + x.message));
+};
+function push() { if (ME && CLOUD) { clearTimeout(timer); timer = setTimeout(flush, 500); } }
+const el = (tag, text, cls) => { const n = document.createElement(tag); n.textContent = text || ''; if (cls) n.className = cls; return n; };
+async function copy(text, btn) {
+  const old = btn.textContent;
+  try { await navigator.clipboard.writeText(text); btn.textContent = 'Copy ho gaya ✓'; } catch { btn.textContent = 'Copy nahi hua'; }
+  setTimeout(() => btn.textContent = old, 1500);
+}
+document.addEventListener('click', e => { const id = e.target.dataset.copy; if (id) copy($(id).textContent, e.target); });
+async function api(data) {
+  const r = await fetch(location.pathname, {method:'POST', body:new URLSearchParams(data)});
+  let d; try { d = await r.json(); } catch { throw new Error('Server error ' + r.status); }
+  if (d.error) throw new Error(d.error);
+  return d;
+}
+for (const [id, src] of Object.entries(<?= json_encode(ICONS) ?>)) {
+  if (!src) continue;
+  const i = el('img'); i.src = src; i.alt = ''; i.onerror = () => i.remove(); $(id).prepend(i);
+}
+const token = new URLSearchParams(location.hash.slice(1)).get('p');
+window.onhashchange = () => location.reload();
+
+if (!token && !CLOUD) {
+  $('auth').hidden = false;
+  log(<?= json_encode($cloudError, JSON_HEX_TAG) ?>);
+  const enter = async data => { log('Ruk jaiye…'); try { await api(data); location.reload(); } catch (x) { log(x.message); } };
+  const cid = <?= json_encode(GOOGLE_CLIENT_ID, JSON_HEX_TAG) ?>;
+  $('gbtn').onclick = () => {
+    if (!cid) return log('Google Client ID abhi nahi dali gayi');
+    const state = crypto.randomUUID();
+    sessionStorage.setItem('gstate', state);
+    location.href = 'https://accounts.google.com/o/oauth2/v2/auth?' + new URLSearchParams({client_id:cid, redirect_uri:location.origin + location.pathname,
+      response_type:'id_token', scope:'openid email profile', state, nonce:crypto.randomUUID(), prompt:'select_account'});
+  };
+  // Google se wapas aane par
+  const back = new URLSearchParams(location.hash.slice(1));
+  if (back.get('id_token') && back.get('state') === sessionStorage.getItem('gstate')) {
+    sessionStorage.removeItem('gstate');
+    history.replaceState(null, '', location.pathname);
+    enter({action:'google', credential:back.get('id_token')});
+  }
+} else if (!token) {
+  // Account ka data is phone par lao; pehla account purana data upload karega
+  const mine = [null, ME].includes(store('owner'));
+  if (!Object.keys(CLOUD).length && mine) { if (KEYS.some(k => store(k) !== null)) push(); }
+  else for (const k of KEYS) k in CLOUD ? localStorage.setItem(k, JSON.stringify(CLOUD[k])) : localStorage.removeItem(k);
+  store('owner', ME);
+  $('logout').onclick = async () => {
+    await flush();
+    try { await api({action:'logout'}); } catch (x) { return log(x.message); }
+    [...KEYS, 'owner'].forEach(k => localStorage.removeItem(k)); location.reload();
+  };
+  $('admin').hidden = false;
+  const f = $('f'), saved = store('cfg');
+  for (const k in saved || {}) if (f.elements[k]) f.elements[k].value = saved[k];
+  const tab = name => document.querySelectorAll('[data-tab]').forEach(b => {
+    const on = b.dataset.tab === name; b.classList.toggle('on', on); $('t-' + b.dataset.tab).hidden = !on;
+  });
+  document.querySelectorAll('[data-tab]').forEach(b => b.onclick = () => { log(''); tab(b.dataset.tab); });
+  const run = async (btn, data, then) => {
+    if (!f.checkValidity()) { tab('set'); f.reportValidity(); return; }
+    if (btn) btn.disabled = true; log('Ruk jaiye…');
+    try { const d = await api({...Object.fromEntries(new FormData(f)), ...data}); log(''); then(d); } catch (x) { log(x.message); }
+    if (btn) btn.disabled = false;
+  };
+  const hidden = store('hidden') || [];
+  const history = () => run($('hist'), {action:'history', days:$('days').value}, d => {
+    const list = d.list.filter(x => !hidden.includes(x.id)), now = Date.now() / 1000;
+    const sum = a => '₹' + a.reduce((t, x) => t + parseFloat(x.amount.replace(/,/g, '')), 0).toFixed(2);
+    const totals = () => { const l = list.filter(x => !hidden.includes(x.id)); $('sTotal').textContent = sum(l); $('sCount').textContent = l.length; $('sToday').textContent = sum(l.filter(x => now - x.at < 86400)); };
+    totals();
+    $('list').replaceChildren(...list.map(x => {
+      const row = el('div', '', 'row'), info = el('div'), side = el('div'), age = Math.floor((now - x.at) / 86400);
+      const cp = el('button', 'Copy', 'mini'), del = el('button', 'Delete', 'mini');
+      cp.onclick = () => copy(`₹${x.amount} | UTR ${x.utr || '-'} | ${new Date(x.at*1000).toLocaleString('en-IN')}`, cp);
+      del.onclick = () => { if (del.textContent === 'Delete') return del.textContent = 'Pakka?'; hidden.push(x.id); store('hidden', hidden.slice(-500)); row.remove(); totals(); };
+      info.append(el('div', x.subject), el('small', (age ? age + ' din pehle' : 'Aaj') + ' · ' + new Date(x.at*1000).toLocaleString('en-IN')), el('small', 'UTR ' + (x.utr || '-')), cp, del);
+      side.append(el('b', '₹' + x.amount)); row.append(info, side); return row;
+    }));
+    if (!list.length) log('Koi payment nahi mili.');
+  });
+  $('hist').onclick = history; $('days').onchange = history;
+  f.onsubmit = e => { e.preventDefault(); store('cfg', Object.fromEntries(new FormData(f))); tab('home'); history(); };
+  $('create').onclick = () => run($('create'), {action:'create', amount:$('amount').value}, d => {
+    $('url').textContent = $('open').href = location.origin + location.pathname + '#p=' + d.token; $('made').hidden = false;
+  });
+  let apis = store('apis') || [];
+  const promptFor = k => {
+    const url = location.origin + location.pathname;
+    return `Meri website mein Akai Anime India UPI subscription payment jodo.
+
+API URL: ${url}
+Sabhi request POST hain (application/x-www-form-urlencoded), jawab JSON hai.
+API key server ke environment variable AKAI_KEY mein rakho, frontend mein kabhi nahi.
+
+Plans (keemat API key ke andar tay hai):
+${k.plans.map(p => `- ${p.name}: plan_days=${p.days}, Rs ${p.price - 1}.99`).join('\n')}
+
+1) action=api_create&key=AKAI_KEY&plan_days=..&ref=USER_ID
+   Jawab: {token, url, amount}. Token user ke saath database mein save karo, user ko url par bhejo.
+2) User se 12 ank ka UTR apni site par lo, server se: action=api_status&token=TOKEN&utr=UTR
+   Jawab: {status:"paid"|"pending", utr, amount, ref, plan_days, valid_till}
+3) Sirf "paid" par plan chalu karo; ref, amount aur plan_days match karo.
+4) utr database mein UNIQUE rakho, dobara aaye to reject karo.
+5) valid_till (Unix time) ke baad plan band karo.
+6) Extra: action=api_info&token=TOKEN, action=api_history&key=AKAI_KEY&days=7
+7) Galti par {error} aata hai. 2 retry do, phir 2 minute ruko.`;
+  };
+  const draw = () => {
+    $('keys').replaceChildren(...apis.map((k, i) => {
+      const box = el('div', '', 'row'), body = el('div');
+      body.style.minWidth = 0; body.style.width = '100%';
+      const tail = k.key.slice(0, 6) + '••••••' + k.key.slice(-6);
+      const code = el('pre', tail), show = el('button', 'Dikhayein', 'mini'), ck = el('button', 'Key copy', 'mini'), cpr = el('button', 'Prompt copy', 'mini'), del = el('button', 'Hatayein', 'mini');
+      show.onclick = () => { const open = code.textContent === tail; code.textContent = open ? k.key : tail; show.textContent = open ? 'Chhupayein' : 'Dikhayein'; };
+      ck.onclick = () => copy(k.key, ck);
+      cpr.onclick = () => copy(promptFor(k), cpr);
+      del.onclick = () => { if (del.textContent === 'Hatayein') return del.textContent = 'Pakka?'; apis.splice(i, 1); store('apis', apis); draw(); };
+      body.append(el('b', k.name), el('small', 'Bani: ' + new Date(k.at).toLocaleString('en-IN')), ...k.plans.map(p => el('span', `${p.name} · ₹${p.price - 1}.99`, 'badge')), code, show, ck, cpr, del);
+      box.append(body); return box;
+    }));
+    if (!apis.length) $('keys').append(el('small', 'Abhi koi API key nahi hai.'));
+  };
+  draw();
+  $('mkkey').onclick = () => {
+    const plans = [...document.querySelectorAll('.plan')].map(p => {
+      const [c, a] = p.querySelectorAll('input');
+      return c.checked && +a.value >= 1 ? {name:c.dataset.name, days:+c.dataset.days, price:Math.floor(+a.value)} : null;
+    }).filter(Boolean);
+    if (!plans.length) return log('Kam se kam ek plan chunein.');
+    run($('mkkey'), {action:'apikey', plans:plans.map(p => p.days + ':' + p.price).join(',')}, d => {
+      const name = $('kname').value.trim() || 'API ' + (apis.length + 1);
+      apis = [{name, key:d.key, plans, at:Date.now()}, ...apis.filter(k => k.key !== d.key)];
+      store('apis', apis); draw(); log('API key save ho gayi.');
+    });
+  };
+  if (saved) history(); else tab('set');
+} else {
+  $('pay').hidden = false;
+  const key = 'utr:' + token.slice(0, 24), lk = 'lock:' + token.slice(0, 24);
+  let max = 2, lockSec = 120, st = store(lk) || {used:0, until:0}, busy = false, clock;
+  const wait = ms => new Promise(r => setTimeout(r, ms));
+  const locked = () => Date.now() < st.until;
+  const lockScreen = () => {
+    $('pop').hidden = false; $('retry').hidden = true;
+    const b = $('vf').querySelector('button'); b.disabled = true; clearInterval(clock);
+    const step = () => {
+      const s = Math.ceil((st.until - Date.now()) / 1000);
+      if (s > 0) return $('left').textContent = Math.floor(s/60) + ':' + String(s%60).padStart(2,'0');
+      clearInterval(clock); st = {used:0, until:0}; store(lk, st);
+      $('pop').hidden = true; b.disabled = false; $('retry').hidden = false; log('Ab dobara try karein.');
+    };
+    clock = setInterval(step, 1000); step();
+  };
+  $('popok').onclick = () => $('pop').hidden = true;
+  const verify = async () => {
+    if (busy) return;
+    if (locked()) return lockScreen();
+    if (!$('vf').reportValidity()) return;
+    const utr = $('utr').value, b = $('vf').querySelector('button');
+    busy = b.disabled = true; $('retry').hidden = true; store(key, utr);
+    let err = 'UTR abhi match nahi hua.';
+    for (let i = 0; i < 3; i++) {
+      log('UTR jaanch rahe hain…');
+      try {
+        const d = await api({action:'check', token, utr});
+        if (d.status === 'paid') {
+          $('box').hidden = $('vf').hidden = true; $('done').hidden = false; log(''); store(lk, {used:0, until:0});
+          $('ref').textContent = 'UTR: ' + d.utr + ' · ' + new Date(d.at * 1000).toLocaleString('en-IN'); return;
+        }
+      } catch (x) { err = x.message; }
+      if (i < 2) await wait(5000);
+    }
+    busy = b.disabled = false;
+    if (st.used >= max) { st.until = Date.now() + lockSec * 1000; store(lk, st); log(err); return lockScreen(); }
+    $('retry').hidden = false; $('retry').textContent = 'Retry (' + (max - st.used) + ' baaki)'; log(err);
+  };
+  $('vf').onsubmit = e => { e.preventDefault(); verify(); };
+  $('retry').onclick = () => { if (!locked()) { st.used++; store(lk, st); } verify(); };
+  api({action:'info', token}).then(d => {
+    $('name').textContent = d.name; $('amt').textContent = '₹' + d.amount;
+    const q = '?pa=' + encodeURIComponent(d.upi).replace('%40','@') + '&pn=' + encodeURIComponent(d.name) + '&am=' + d.amount + '&cu=INR';
+    $('upi').href = 'upi://pay' + q; $('gpay').href = 'tez://upi/pay' + q; $('phonepe').href = 'phonepe://pay' + q; $('paytm').href = 'paytmmp://pay' + q;
+    new QRCode($('qr'), {text:'upi://pay' + q, width:220, height:220, colorDark:'#2a170b', colorLight:'#ffffff'});
+    max = d.retries; lockSec = d.lock;
+    const s = store(key); if (s) $('utr').value = s;
+    if (locked()) lockScreen(); else if (s) verify();
+  }).catch(x => log(x.message));
+}
+</script>
+</body>
+</html>
